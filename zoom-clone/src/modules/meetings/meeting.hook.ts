@@ -1,0 +1,175 @@
+import { useAtomValue } from "jotai";
+import { useEffect, useRef, useState } from "react";
+import { currentUserAtom } from "../auth/current-user.state";
+import { io, Socket } from "socket.io-client";
+import Peer from "peerjs";
+
+export interface Participant {
+    id:string;
+    name:string;
+    stream: MediaStream | null;
+    cameraOn: boolean;
+    voiceOn: boolean;
+    isHost?: boolean;
+}
+
+export const useMeeting = (meetingId: string) => {
+    const [ localStreams, setLocalStreams ] = useState<MediaStream[]>([]);
+    const currentUser = useAtomValue(currentUserAtom);
+    const [me, setMe] = useState<Participant>({
+        id:currentUser!.id,
+        name:currentUser!.name,
+        stream:localStreams[0],
+        cameraOn: true,
+        voiceOn: true,
+    });
+
+    const socketRef = useRef<Socket>(null);
+    const peerRef = useRef<Peer>(null);
+    const participantsRef = useRef<Map<string,Participant>>(new Map());
+    const  [participants, setParticipants] = useState<Map<string,Participant>>(
+        new Map()
+    );
+
+    useEffect(() => {
+        participantsRef.current = participants;
+    }, [participants]);
+
+    useEffect(() => {
+        setMe((prev) =>({...prev, stream:localStreams[0]}));
+    }, [localStreams]);
+
+    const getStream = async () => {
+        const stream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: true,
+        });
+        setLocalStreams((prev) => [...prev, stream]);
+    };
+
+    const toggleVideo = () => {
+        let cameraOn = false;
+        const localStream = me.stream;
+        if (localStream != null) {
+            const videoTracks = localStream.getVideoTracks();
+            videoTracks.forEach((track)=> {
+                track.enabled = !track.enabled;
+            });
+            cameraOn = videoTracks[0]?.enabled;
+        }
+        setMe((prev) => ({...prev, cameraOn}))
+
+        socketRef.current?.emit('update-participant',meetingId, {
+            id:me.id,
+            name:me.name,
+            voiceOn:me.voiceOn,
+            cameraOn,
+        });
+    }
+
+    const toggleVoice = () => {
+        let voiceOn = false;
+        const localStream = me.stream;
+        if (localStream != null) {
+            const audioTracks = localStream.getAudioTracks();
+            audioTracks.forEach((track)=> {
+                track.enabled = !track.enabled;
+            });
+            voiceOn = audioTracks[0]?.enabled;
+        }
+        setMe((prev) => ({...prev, voiceOn}))
+
+        socketRef.current?.emit('update-participant',meetingId, {
+            id:me.id,
+            name:me.name,
+            voiceOn,
+            cameraOn:me.cameraOn,
+        });
+    }
+
+    const join = async () => {
+        const localStream = me.stream;
+        if (localStream == null || currentUser == null) return;
+        socketRef.current =io(import.meta.env.VITE_API_URL);
+        const socket = socketRef.current;
+        socket.on("connect",()=>handleSocketConnected(localStream))    
+        
+        socket.on('participant-joined',(data)=> handleJoined(data,localStream))
+
+        socket.on('participant-updated',(data)=> {
+            setParticipants((prev)=> {
+                const newMap = new Map(prev);
+                newMap.set(data.participant.id, {
+                    ...data.participant,
+                    stream: prev.get(data.participant.id)?.stream,
+                });
+                return newMap;
+            });
+        })
+    };
+
+    const handleSocketConnected = (localStream:MediaStream) => {
+        const socket = socketRef.current;
+        if (socket == null) return;
+
+        peerRef.current = new Peer(me.id, {
+            host: "0.peerjs.com",
+            port: 443,
+            secure: true,
+        });
+        const peer = peerRef.current;
+
+        peer.on("open",()=> {
+            socket.emit("join-meeting",meetingId,{
+                id:me.id,
+                name:me.name,
+                voiceOn:me.voiceOn,
+                cameraOn:me.cameraOn,
+            });
+        });
+
+        peer.on("call",(mediaConn)=> {
+            mediaConn.answer(localStream);
+            mediaConn.on('stream',(remoteStream)=>{
+                const callerId = mediaConn.peer;
+                setParticipants((prev)=> {
+                    const newMap = new Map(prev);
+                    const existingParticipant = prev.get(callerId);
+                    if(existingParticipant) {
+                        newMap.set(callerId, {
+                            ...existingParticipant,
+                            stream: remoteStream,
+                        });
+                    }
+                    return newMap;
+                });
+            });
+        })
+    };
+
+    const handleJoined = (data:{participants:Participant[]}, localStream:MediaStream) => {
+        if(peerRef.current == null) return;
+        data.participants.forEach((participant:Participant)=> {
+            // 自分自身にはcallを開始しない
+            if(participant.id === me.id) {
+            
+            const call = peerRef.current!.call(participant.id, localStream);
+
+            call.on('stream',(remoteStream)=>{
+                setParticipants((prev)=> {
+                    const newMap = new Map(prev);
+                    newMap.set(participant.id, {
+                        ...participant,
+                        stream: remoteStream,
+                    });
+                    return newMap;
+                });
+            });
+        }else{
+            setMe((prev)=> ({...prev, isHost: participant.isHost}));
+        }
+        });
+
+    };
+    return {me, getStream,toggleVideo,toggleVoice,join, participants}
+};
